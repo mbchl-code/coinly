@@ -10,6 +10,8 @@ const LONG_PRESS = 220
 /** Мышь: удержание категории на месте открывает редактор (на таче — поднять и отпустить на месте) */
 const EDIT_PRESS = 450
 const SLOP = 8
+const SCROLL_EDGE = 72
+const SCROLL_SPEED = 850 // CSS px / s at the very edge
 
 interface Options {
   map: CoinMap
@@ -131,6 +133,65 @@ export function useCoinDrag(options: Options) {
   useEffect(() => {
     const sp = springs.current
 
+    let pointer: { x: number; y: number } | null = null
+    let frame: number | null = null
+    let lastFrame: number | null = null
+    const tabBar = document.querySelector('.tabbar')
+
+    const targetAt = (gest: Gesture, x: number, y: number) => {
+      const hit = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-coin-id]')
+      const target = hit ? opts.current.map.get(hit.dataset.coinId!) : undefined
+      return target && canFlow(gest.coin, target) ? target : undefined
+    }
+
+    const updateTarget = (gest: Gesture, x: number, y: number) => {
+      const over = targetAt(gest, x, y)?.id ?? null
+      if (over === gest.over) return
+      gest.over = over
+      setOverId(over)
+      if (over) haptic.select()
+    }
+
+    const stopScroll = () => {
+      if (frame !== null) cancelAnimationFrame(frame)
+      frame = null
+      pointer = null
+      lastFrame = null
+    }
+
+    const autoScroll = (now: number) => {
+      frame = null
+      const gest = g.current
+      if (!gest?.started || !gest.moved || !pointer) return
+      const viewport = window.visualViewport
+      const top = viewport?.offsetTop ?? 0
+      const viewportBottom = top + (viewport?.height ?? window.innerHeight)
+      // Начинаем прокрутку над фиксированной навигацией, не под ней.
+      const bottom = Math.min(viewportBottom, tabBar?.getBoundingClientRect().top ?? viewportBottom)
+      const edge = Math.min(SCROLL_EDGE, (bottom - top) / 3)
+      const { x, y } = pointer
+      if (edge <= 0 || y < top || y >= viewportBottom || x < 0 || x >= window.innerWidth) {
+        lastFrame = null
+        return
+      }
+      const ratio = y < top + edge
+        ? -Math.min(1, (top + edge - y) / edge)
+        : Math.max(0, Math.min(1, (y - bottom + edge) / edge))
+      if (!ratio) {
+        lastFrame = null
+        return
+      }
+      const dt = lastFrame === null ? 16.7 : Math.min(now - lastFrame, 32)
+      lastFrame = now
+      const scrollY = window.scrollY
+      // Instant deltas compose across frames, unlike CSS smooth scrolling.
+      const step = Math.sign(ratio) * Math.max(1, SCROLL_SPEED * Math.abs(ratio) * dt / 1000)
+      window.scrollBy({ top: step, behavior: 'instant' })
+      updateTarget(gest, x, y) // монеты под пальцем меняются даже без pointermove
+      if (window.scrollY !== scrollY) frame = requestAnimationFrame(autoScroll)
+      else lastFrame = null
+    }
+
     const move = (e: PointerEvent) => {
       const gest = g.current
       if (!gest || e.pointerId !== gest.pointerId) return
@@ -144,19 +205,17 @@ export function useCoinDrag(options: Options) {
       tracker.current.add(e.clientX, e.clientY)
       sp.x.set(e.clientX - gest.offX)
       sp.y.set(e.clientY - gest.offY)
-      const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>('[data-coin-id]')
-      const target = hit ? opts.current.map.get(hit.dataset.coinId!) : undefined
-      const over = target && canFlow(gest.coin, target) ? target.id : null
-      if (over !== gest.over) {
-        gest.over = over
-        setOverId(over)
-        if (over) haptic.select()
+      updateTarget(gest, e.clientX, e.clientY)
+      if (gest.moved) {
+        pointer = { x: e.clientX, y: e.clientY }
+        if (frame === null) frame = requestAnimationFrame(autoScroll)
       }
     }
 
     const finish = (e: PointerEvent, cancelled: boolean) => {
       const gest = g.current
       if (!gest || e.pointerId !== gest.pointerId) return
+      stopScroll()
       clear(gest)
       if (gest.longPressed) return
       if (!gest.started) {
@@ -167,7 +226,7 @@ export function useCoinDrag(options: Options) {
         return
       }
       const v = tracker.current.get()
-      const target = !cancelled && gest.over ? opts.current.map.get(gest.over) : undefined
+      const target = !cancelled && gest.moved ? targetAt(gest, e.clientX, e.clientY) : undefined
       setOverId(null)
       if (target) {
         // Монета «падает» в цель, лист открывается сразу — без ожидания анимации
@@ -183,8 +242,9 @@ export function useCoinDrag(options: Options) {
         opts.current.onDrop(gest.coin, target)
       } else {
         // Возврат на место с унаследованной скоростью; немного пружинит — жест нёс импульс
-        sp.x.to(gest.originX, { damping: 0.8, response: 0.4, velocity: v.x })
-        sp.y.to(gest.originY, { damping: 0.8, response: 0.4, velocity: v.y }, () => setSource(null))
+        const r = gest.disc.isConnected ? gest.disc.getBoundingClientRect() : null
+        sp.x.to(r?.left ?? gest.originX, { damping: 0.8, response: 0.4, velocity: v.x })
+        sp.y.to(r?.top ?? gest.originY, { damping: 0.8, response: 0.4, velocity: v.y }, () => setSource(null))
         sp.s.to(1, { damping: 1, response: 0.3 })
         if (!cancelled && !gest.moved && gest.coin.kind === 'expense') opts.current.onLongPress?.(gest.coin)
       }
@@ -192,7 +252,7 @@ export function useCoinDrag(options: Options) {
 
     const up = (e: PointerEvent) => finish(e, false)
     const cancel = (e: PointerEvent) => finish(e, true)
-    // Пока тащим — блокируем скролл страницы
+    // Во время перетаскивания нативный свайп не должен отменять жест: скроллом управляет autoScroll.
     const touchMove = (e: TouchEvent) => g.current?.started && e.cancelable && e.preventDefault()
 
     window.addEventListener('pointermove', move)
@@ -200,6 +260,8 @@ export function useCoinDrag(options: Options) {
     window.addEventListener('pointercancel', cancel)
     document.addEventListener('touchmove', touchMove, { passive: false })
     return () => {
+      stopScroll()
+      clear(g.current)
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', cancel)
